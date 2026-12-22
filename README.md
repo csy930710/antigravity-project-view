@@ -1,39 +1,94 @@
-# Antigravity 项目视图插件 (`project-view`)
+# Antigravity 项目视图 · Antigravity Project View
 
-在 Antigravity 左侧点击 **项目视图**，按项目聚合浏览本地项目与历史对话。基于零依赖 Python 3 标准库与原生 HTML/CSS/JS 构建，遵循 Antigravity MCP Apps（SEP-1865 + `com.google.antigravity/ui`）规范。
+在 Windows 版 Antigravity 左侧点击 **项目视图**，在主内容区按项目聚合浏览本地项目与历史对话，支持卡片/列表切换、`Ctrl + K` 实时搜索、项目置顶与拖拽排序、打开本地目录以及对话置顶、重命名与归档。
 
-## 功能特性
+**[下载安装包](https://github.com/csy930710/antigravity-project-view/releases/latest) · [安装与更新说明](INSTALL.md) · [MIT](LICENSE)**
 
-- **左侧全局入口**：通过 `global` 入口全宽打开，同时支持在右侧辅助面板（`aux_pane`）呼出。
-- **按项目聚合展示对话**：自动解析 `~/.gemini/config/projects/*.json`（兼容本地目录与 Git 仓库，过滤内部 Sidecar 虚拟项目）与 `~/.gemini/antigravity/conversation_summaries.db`（过滤子代理会话，自动合并 `annotations/*.pbtxt` 标题）。
-- **卡片 / 列表视图切换**：卡片展示项目路径、对话数与最近 3 条对话预览；列表紧凑浏览，支持一键切换。
-- **实时搜索（`Ctrl + K`）**：按项目名称、本地目录路径、对话标题与摘要实时过滤。
-- **插件内项目管理**：项目置顶/取消置顶、拖拽手动排序及按名称/最近更新排序，一键打开本地项目文件夹。
-- **对话管理与快捷继续**：支持对话置顶、重命名（自定义别名，可恢复原标题）、归档/取消归档（右上角可切“显示已归档”）；点击对话查看完整摘要，支持一键复制标题（配合 `Ctrl + K` 快速切回原对话）或通过 `antigravity://open?prompt=...` 预填上下文发起新对话。
-- **宿主主题自适应**：自动同步 Antigravity 明暗主题及宿主 CSS 变量。
+![使用示例数据展示 Antigravity 项目视图，左侧有置顶项目、所有项目与最近对话，右侧是项目卡片](docs/preview.png)
 
-> **说明**：所有置顶、项目排序、对话别名与归档状态保存在插件专属的 `${PLUGIN_DATA}/prefs.json`，不篡改 Antigravity 内部文件。
+> 这是基于 Antigravity MCP Apps（SEP-1865 + `com.google.antigravity/ui`）规范开发的社区插件。界面在 Antigravity 内原生运行并自动跟随浅色/深色主题。插件以只读方式读取本地项目与对话索引，所有置顶、排序、对话别名与归档状态独立保存在插件专属数据目录中，不篡改 Antigravity 内部文件。
 
-## 安装与更新（Windows）
+## 让 AI 帮你安装
 
-需要 Python 3.10+。在 PowerShell 中克隆仓库并运行安装脚本：
+在 **Windows 版 Antigravity 的本地对话** 中直接发送下面这段话（需已安装 Python 3.10+）：
+
+```text
+请帮我安装 https://github.com/csy930710/antigravity-project-view 的稳定版本 v1.0.0。
+先查看 README.md 和 INSTALL.md，并检查本机 Windows 与 Python 3.10+ 环境。
+将仓库克隆到用户目录下独立的 antigravity-project-view 文件夹（不要覆盖已有项目），或下载最新 Release 的安装包。
+检查 install.ps1 后执行安装，并运行 python -m unittest discover -s tests -v 验证。
+不要关闭 Antigravity，安装完成后告诉我如何打开「项目视图」。
+```
+
+安装完成后，在 Antigravity 左侧点击 **项目视图**（或在 **Plugins > Installed** 中查看 `project-view`，如左侧入口未立即出现可重启一次 Antigravity 桌面端）。
+
+## 手动安装
+
+当前版本在 Windows + Python 3.13 上验证，运行插件无需 Node.js、第三方 Python 包或 API Key。提供以下三种方式（任选其一）：
+
+### 方式一：下载标准单插件包（最简，免脚本、免 Git）
+
+Antigravity 插件标准格式为顶层包含 `plugin.json` 和 `mcp_config.json` 的自包含目录。
+
+1. 前往 [Releases](https://github.com/csy930710/antigravity-project-view/releases/latest) 下载 **`project-view-1.0.0.zip`**。
+2. 将压缩包内全部文件解压到：
+   ```text
+   %USERPROFILE%\.gemini\config\plugins\project-view\
+   ```
+   确保 `plugin.json` 与 `mcp_config.json` 位于该目录的第一层。
+3. 如本机装有 Antigravity CLI，也可对解压目录执行 `agy plugin install <解压目录>`。
+
+### 方式二：下载完整安装包并运行脚本（免 Git）
+
+1. 前往 [Releases](https://github.com/csy930710/antigravity-project-view/releases/latest) 下载 **`antigravity-project-view-1.0.0.zip`** 并解压。
+2. 在解压后的根目录打开 PowerShell 运行：
+   ```powershell
+   .\install.ps1
+   ```
+
+### 方式三：使用 Git 克隆安装
 
 ```powershell
-git clone https://github.com/csy930710/antigravity-project-view.git
+git clone --depth 1 --branch v1.0.0 https://github.com/csy930710/antigravity-project-view.git
 Set-Location antigravity-project-view
 .\install.ps1
 ```
 
-脚本会将插件复制到 `%USERPROFILE%\.gemini\config\plugins\project-view`；如当前在 Antigravity 终端内运行，会自动触发刷新 MCP 服务。
+详细校验、更新与卸载步骤请参阅 [安装与更新说明 (INSTALL.md)](INSTALL.md)。
 
-首次安装或更新后端代码后，如左侧尚未出现最新状态，可在 **Plugins > Installed > project-view** 重启 MCP 服务，或重新打开项目视图页面。
+## 功能一览
 
-## 运行测试
+| 功能 | 说明 |
+| --- | --- |
+| **左侧全局入口 & 侧栏面板** | 支持通过左侧 **项目视图**（`global`）全宽打开，也支持在对话右侧辅助面板（`aux_pane`）呼出 |
+| **按项目聚合浏览对话** | 自动解析 `~/.gemini/config/projects/*.json`（兼容普通目录与 Git 仓库，过滤内部 Sidecar 虚拟项目）与主对话索引（自动过滤子代理对话），未归属项目的对话归入“独立对话” |
+| **卡片 / 列表视图切换** | 卡片视图直观展示项目路径、对话数与最近 3 条对话预览；列表视图紧凑高密度，点击进入项目详情 |
+| **实时搜索（`Ctrl + K`）** | 按项目名、目录路径、对话标题与摘要实时过滤 |
+| **项目置顶与拖拽排序** | 支持图钉置顶、侧栏/卡片/列表拖拽手动排序，或按最近更新 / 名称排序 |
+| **打开本地项目文件夹** | 一键用 Windows 资源管理器打开对应项目目录 |
+| **对话置顶 / 重命名 / 归档** | 支持置顶对话、设置自定义显示别名（可随时恢复原生标题）及归档/取消归档（右上角可切换“已归档”） |
+| **对话详情与快捷续聊** | 点击对话查看完整摘要与元信息，一键复制标题（在 Antigravity 按 `Ctrl + K` 粘贴直达原对话），或通过 `antigravity://open?prompt=...` 预填上下文发起新对话 |
+| **宿主明暗主题自适应** | 自动读取 Antigravity 宿主主题与 CSS 变量，浅色/深色无缝融合 |
+
+> 页面可见时每 5 秒自动检查本地索引变化。
+
+## 数据与隐私
+
+- **只读本机索引**：仅只读读取 `%USERPROFILE%\.gemini\config\projects\*.json`、`%USERPROFILE%\.gemini\antigravity\conversation_summaries.db` 与 `annotations\*.pbtxt`，绝不修改 Antigravity 内部数据库或 `config.json`。
+- **独立持久化**：项目置顶/排序、对话置顶/别名/归档及视图布局偏好均保存在 Antigravity 分配的 `${PLUGIN_DATA}\prefs.json` 中。
+- **零联网外传**：纯本地 Python 标准库 stdio 服务，无外网请求、无遥测统计、不监听本地网络端口。
+
+## 开发与打包
 
 ```powershell
+# 运行单元测试
 python -m unittest discover -s tests -v
+
+# 用虚拟示例数据重新生成界面预览图 (docs/preview.png)
+python tools/render_preview.py
+
+# 构建 Release 压缩包与 SHA256SUMS.txt（输出到 dist/）
+python tools/package.py
 ```
 
-## 许可证
-
-本项目基于 [MIT License](LICENSE) 开源发布。
+本项目基于 [MIT 许可证](LICENSE) 发布。

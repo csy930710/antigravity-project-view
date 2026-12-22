@@ -1,15 +1,18 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "project-view",
   "displayName": "项目视图",
   "version": "1.0.0",
   "description": "在 Antigravity 左侧按项目聚合浏览本地项目与对话，支持卡片/列表切换、关键词搜索、项目置顶排序、打开项目文件夹及对话置顶、重命名与归档。",
+  "logo": "assets/logo.svg",
   "author": {
     "name": "csy930710",
     "url": "https://github.com/csy930710"
   },
   "homepage": "https://github.com/csy930710/antigravity-project-view",
   "repository": "https://github.com/csy930710/antigravity-project-view",
-  "logo": "assets/logo.svg",
+  "license": "MIT",
+  "keywords": ["antigravity", "project-view", "sidebar", "mcp-app", "windows"],
   "suggestedPrompts": [
     "列出我本地所有项目和最近的对话",
     "打开项目视图",
