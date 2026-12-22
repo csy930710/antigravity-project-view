@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.data/
+prefs.json
+.venv/
+.env*
+.build/
+dist/
+node_modules/
+*.sqlite*
+*.db
+*.log
+*.zip

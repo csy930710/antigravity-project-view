@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "project-view": {
+      "command": "python",
+      "args": ["-u", "${PLUGIN_ROOT}/server.py", "--data-dir", "${PLUGIN_DATA}"]
+    }
+  }
+}
