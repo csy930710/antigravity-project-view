@@ -30,12 +30,12 @@ Antigravity 插件的官方标准格式是**自包含插件目录**（顶层包�
 
 ### 方式 A：标准单插件包直装（无需脚本）
 
-1. 下载 `project-view-1.0.0.zip`。
+1. 下载 `project-view-1.1.0.zip`。
 2. 在 PowerShell 中解压到 Antigravity 全局插件目录：
    ```powershell
    $dest = Join-Path $env:USERPROFILE '.gemini\config\plugins\project-view'
    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-   Expand-Archive -Path .\project-view-1.0.0.zip -DestinationPath $dest -Force
+   Expand-Archive -Path .\project-view-1.1.0.zip -DestinationPath $dest -Force
    ```
 3. 确认 `%USERPROFILE%\.gemini\config\plugins\project-view\plugin.json` 位于第一层。
 4. 如果已安装 Antigravity CLI（`agy`），也可直接运行：
@@ -47,7 +47,7 @@ Antigravity 插件的官方标准格式是**自包含插件目录**（顶层包�
 
 ```powershell
 # Git 方式（ZIP 用户直接进入解压目录跳过前两行）
-git clone --depth 1 --branch v1.0.0 https://github.com/csy930710/antigravity-project-view.git
+git clone --depth 1 --branch v1.1.0 https://github.com/csy930710/antigravity-project-view.git
 Set-Location .\antigravity-project-view
 
 # 安装到 %USERPROFILE%\.gemini\config\plugins\project-view

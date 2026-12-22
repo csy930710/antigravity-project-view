@@ -284,7 +284,7 @@ def build_demo_snapshot() -> dict:
             "conversationAliases": {},
         },
         "meta": {
-            "version": "1.0.0",
+            "version": "1.1.0",
             "syncMode": "local",
             "projectCount": len(projects),
             "conversationCount": len(conversations),

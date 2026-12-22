@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from ctypes import wintypes
 import json
 import ntpath
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,13 +26,19 @@ from typing import Any
 
 BASE = Path(__file__).resolve().parent
 PLUGIN_META = json.loads((BASE / "plugin.json").read_text(encoding="utf-8"))
-VERSION = PLUGIN_META.get("version", "1.0.0")
+VERSION = PLUGIN_META.get("version", "1.1.0")
 APP_URI = "ui://project-view/app.html"
 APP_MIME = "text/html;profile=mcp-app"
 
 GUID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 PBTXT_TITLE_RE = re.compile(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"')
 PBTXT_ESC_RE = re.compile(r'\\([0-7]{1,3}|[abfnrtv\\\'"]|x[0-9a-fA-F]{2})')
+INVALID_FOLDER_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 VALID_LAYOUTS = {"grid", "list"}
 VALID_SORTS = {"manual", "recent", "name"}
@@ -113,6 +124,21 @@ def sanitize_prefs(raw: Any) -> dict[str, Any]:
     return base
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def prefs_path(data_dir: Path | None = None) -> Path:
     return (data_dir or DATA_DIR) / "prefs.json"
 
@@ -129,19 +155,7 @@ def load_prefs(data_dir: Path | None = None) -> dict[str, Any]:
 
 def save_prefs(prefs: dict[str, Any], data_dir: Path | None = None) -> dict[str, Any]:
     clean = sanitize_prefs(prefs)
-    path = prefs_path(data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".prefs-", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(clean, handle, ensure_ascii=False, indent=2)
-        os.replace(tmp_name, path)
-    finally:
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+    _atomic_write_json(prefs_path(data_dir), clean)
     return clean
 
 
@@ -164,6 +178,46 @@ def uri_to_local_path(uri: str) -> str:
     return os.path.normpath(raw)
 
 
+def local_path_to_uri(path: str) -> str:
+    """将 Windows 本地路径编码为与 Antigravity 原生一致的 file:///g%3A/... URI."""
+    cleaned = os.path.normpath(path.strip().removeprefix("\\\\?\\"))
+    m = re.match(r"^([a-zA-Z]):(?:\\(.*))?$", cleaned)
+    if m:
+        drive = m.group(1).lower()
+        rest = (m.group(2) or "").replace("\\", "/")
+        encoded_rest = urllib.parse.quote(rest, safe="/")
+        return f"file:///{drive}%3A/{encoded_rest}" if encoded_rest else f"file:///{drive}%3A"
+    return Path(cleaned).resolve().as_uri()
+
+
+def detect_git_branch(folder: Path) -> str | None:
+    """检测目录是否为 Git 仓库；若是，解析其当前/默认分支名."""
+    git_entry = folder / ".git"
+    if not git_entry.exists():
+        return None
+    head_file = git_entry / "HEAD" if git_entry.is_dir() else None
+    if head_file is None and git_entry.is_file():
+        try:
+            content = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if content.lower().startswith("gitdir:"):
+                gitdir = Path(content.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (folder / gitdir).resolve()
+                head_file = gitdir / "HEAD"
+        except OSError:
+            head_file = None
+    if head_file and head_file.is_file():
+        try:
+            first_line = head_file.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first_line.startswith("ref: refs/heads/"):
+                branch = first_line.removeprefix("ref: refs/heads/").strip()
+                if branch:
+                    return branch
+        except (OSError, IndexError):
+            pass
+    return "main"
+
+
 def parse_timestamp_ms(value: Any) -> int:
     if isinstance(value, (int, float)):
         return int(value * 1000) if value < 1e12 else int(value)
@@ -172,7 +226,6 @@ def parse_timestamp_ms(value: Any) -> int:
     text = value.strip().replace(" ", "T")
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    # Python fromisoformat 只稳定接受最多 6 位微秒，截断多余纳秒位
     text = re.sub(r"\.(\d{6})\d+", r".\1", text)
     try:
         dt = datetime.fromisoformat(text)
@@ -249,7 +302,6 @@ def load_projects(config_dir: Path | None = None) -> list[dict[str, Any]]:
             continue
         if not isinstance(raw, dict):
             continue
-        # 过滤系统 Sidecar 专用虚拟项目
         if raw.get("sidecar"):
             continue
         roots: list[str] = []
@@ -581,6 +633,168 @@ def apply_conversation_update(
     return build_snapshot(config_dir, antigravity_dir, data_dir)
 
 
+# ======================== 项目与本地文件夹管理 ========================
+
+
+def create_local_folder(parent_dir: str, folder_name: str) -> dict[str, Any]:
+    parent_str = str(parent_dir or "").strip()
+    name = str(folder_name or "").strip()
+    if not parent_str:
+        raise ValueError("请先选择父目录")
+    parent = Path(parent_str)
+    if not parent.is_dir():
+        raise ValueError(f"父目录不存在：{parent_str}")
+    if (
+        not name
+        or name in (".", "..")
+        or name.endswith((" ", "."))
+        or INVALID_FOLDER_CHARS_RE.search(name)
+        or name.upper().split(".")[0] in WINDOWS_RESERVED_NAMES
+    ):
+        raise ValueError("文件夹名称不合法，请避免包含特殊字符或系统保留名")
+
+    target = parent / name
+    if target.exists():
+        raise ValueError(f"目标路径已存在：{target}")
+
+    target.mkdir(parents=False, exist_ok=False)
+    return {
+        "ok": True,
+        "path": str(target),
+        "isGit": False,
+        "defaultBranch": "",
+    }
+
+
+def pick_local_folder(initial_dir: str = "") -> dict[str, Any]:
+    if sys.platform != "win32":
+        raise ValueError("文件夹选择对话框仅支持 Windows 环境")
+    init_dir = str(initial_dir or "").strip()
+    if not init_dir or not Path(init_dir).is_dir():
+        init_dir = str(Path.home())
+
+    script = (
+        "import json, sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "root.update()\n"
+        "path = filedialog.askdirectory(title='选择项目文件夹', initialdir=req.get('initialDir') or '', mustexist=True)\n"
+        "root.destroy()\n"
+        "sys.stdout.write(json.dumps({'path': path or ''}, ensure_ascii=True))\n"
+    )
+    req_bytes = json.dumps({"initialDir": init_dir}, ensure_ascii=True).encode("ascii")
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", script],
+            input=req_bytes,
+            capture_output=True,
+            creationflags=creation_flags,
+            timeout=115,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("等待选择文件夹超时，请重新点击选择") from exc
+    if res.returncode != 0:
+        err_text = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise OSError(f"打开系统文件夹选择框失败{('：' + err_text[:120]) if err_text else ''}")
+    raw_out = (res.stdout or b"").decode("utf-8", errors="replace").strip()
+    data = json.loads(raw_out or "{}")
+    selected = str(data.get("path") or "").strip()
+    if not selected:
+        return {"ok": True, "cancelled": True, "path": ""}
+    normed = os.path.normpath(selected)
+    branch = detect_git_branch(Path(normed))
+    return {
+        "ok": True,
+        "cancelled": False,
+        "path": normed,
+        "isGit": branch is not None,
+        "defaultBranch": branch or "",
+    }
+
+
+def save_project_config(
+    args: dict[str, Any],
+    config_dir: Path | None = None,
+    antigravity_dir: Path | None = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    name = " ".join(str(args.get("name") or "").split())[:120]
+    if not name:
+        raise ValueError("请输入项目名称")
+
+    raw_roots = args.get("roots")
+    if not isinstance(raw_roots, list) or not raw_roots:
+        raise ValueError("请至少添加一个有效的本地文件夹")
+
+    cleaned_roots: list[Path] = []
+    seen_norm: set[str] = set()
+    for item in raw_roots:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        p = Path(os.path.normpath(item.strip()))
+        if not p.is_dir():
+            raise ValueError(f"本地目录不存在：{p}")
+        key = norm_path(str(p))
+        if key not in seen_norm:
+            seen_norm.add(key)
+            cleaned_roots.append(p)
+
+    if not cleaned_roots:
+        raise ValueError("请至少添加一个有效的本地文件夹")
+
+    projects_dir = (config_dir or CONFIG_DIR) / "projects"
+    projects_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_pid = str(args.get("projectId") or "").strip()
+    is_new = not raw_pid
+    if is_new:
+        pid = str(uuid.uuid4())
+        payload: dict[str, Any] = {
+            "id": pid,
+            "name": name,
+            "projectResources": {"resources": []},
+            "settings": {},
+            "isWorkspaceOnly": False,
+        }
+    else:
+        if not GUID_RE.fullmatch(raw_pid):
+            raise ValueError("无效的项目 ID")
+        pid = raw_pid
+        file_path = projects_dir / f"{pid}.json"
+        if not file_path.is_file():
+            raise ValueError("找不到要编辑的项目配置文件")
+        existing = json.loads(file_path.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict) or existing.get("sidecar"):
+            raise ValueError("不支持修改系统内置 Sidecar 项目")
+        payload = dict(existing)
+        payload["id"] = pid
+        payload["name"] = name
+
+    resources: list[dict[str, Any]] = []
+    for folder in cleaned_roots:
+        uri = local_path_to_uri(str(folder))
+        branch = detect_git_branch(folder)
+        if branch is not None:
+            resources.append({"gitFolder": {"folderUri": uri, "defaultBranch": branch}})
+        else:
+            resources.append({"folderUri": uri})
+
+    payload["projectResources"] = {"resources": resources}
+    _atomic_write_json(projects_dir / f"{pid}.json", payload)
+
+    snap = build_snapshot(config_dir, antigravity_dir, data_dir)
+    snap["savedProjectId"] = pid
+    snap["isNewProject"] = is_new
+    return snap
+
+
+# ======================== Windows 剪贴板与一键跳转 ========================
+
+
 def set_windows_clipboard(text: str) -> None:
     if sys.platform != "win32":
         raise ValueError("仅支持在 Windows 下写入系统剪贴板")
@@ -609,7 +823,13 @@ def set_windows_clipboard(text: str) -> None:
     ctypes.memmove(ptr, encoded, len(encoded))
     kernel32.GlobalUnlock(hmem)
 
-    if not user32.OpenClipboard(None):
+    opened = False
+    for _ in range(4):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.03)
+    if not opened:
         kernel32.GlobalFree(hmem)
         raise OSError("剪贴板被其他程序占用，请重试")
     try:
@@ -619,6 +839,257 @@ def set_windows_clipboard(text: str) -> None:
             raise OSError("写入剪贴板失败")
     finally:
         user32.CloseClipboard()
+
+
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+def get_windows_clipboard() -> str:
+    if sys.platform != "win32":
+        return ""
+    cf_unicodetext = 13
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    for _ in range(4):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        return ""
+    try:
+        handle = user32.GetClipboardData(cf_unicodetext)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+_JUMP_LOCK = threading.Lock()
+
+
+def _send_key_events(events: list[tuple[int, bool]]) -> None:
+    """使用 Win32 SendInput 发送按键序列（附带硬件扫描码 wScan，确保 Electron/Chromium 识别）."""
+    input_keyboard = 1
+    keyeventf_keyup = 0x0002
+    user32 = ctypes.windll.user32
+    arr = (_INPUT * len(events))()
+    for idx, (vk, is_up) in enumerate(events):
+        scan = user32.MapVirtualKeyW(vk, 0)
+        arr[idx].type = input_keyboard
+        arr[idx].union.ki.wVk = vk
+        arr[idx].union.ki.wScan = scan
+        arr[idx].union.ki.dwFlags = keyeventf_keyup if is_up else 0
+        arr[idx].union.ki.time = 0
+        arr[idx].union.ki.dwExtraInfo = 0
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+    sent = user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+    if sent != len(events):
+        raise OSError("发送快捷键到 Antigravity 窗口失败")
+
+
+def _tap_key(vk: int) -> None:
+    _send_key_events([(vk, False)])
+    time.sleep(0.03)
+    _send_key_events([(vk, True)])
+
+
+def _press_combo(mod_vk: int, key_vk: int) -> None:
+    _send_key_events([(mod_vk, False)])
+    time.sleep(0.025)
+    _send_key_events([(key_vk, False)])
+    time.sleep(0.03)
+    _send_key_events([(key_vk, True)])
+    time.sleep(0.025)
+    _send_key_events([(mod_vk, True)])
+
+
+def _foreground_process_name() -> str:
+    if sys.platform != "win32":
+        return ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return ""
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    process_query_limited = 0x1000
+    handle = kernel32.OpenProcess(process_query_limited, False, pid.value)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(512)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return Path(buf.value).name.lower()
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _perform_antigravity_jump(query_text: str, auto_enter: bool) -> None:
+    """在互斥锁内执行切窗 + Ctrl+K + 清空粘贴 + 可选回车，避免时序竞态与视图切走中断 RPC."""
+    with _JUMP_LOCK:
+        # 稍微让出时间，确保 MCP JSON-RPC 响应已返回前端，再切走当前全页视图
+        time.sleep(0.06)
+        set_windows_clipboard(query_text)
+        os.startfile("antigravity://open")
+
+        deadline = time.monotonic() + 1.4
+        while time.monotonic() < deadline:
+            if "antigravity" in _foreground_process_name():
+                break
+            time.sleep(0.05)
+
+        # 等待 Electron 完成从全页插件切回主窗口并稳定焦点
+        time.sleep(0.55)
+
+        # 再次确认剪贴板内容无残留，避免粘贴成前一次点击的对话标题
+        if get_windows_clipboard() != query_text:
+            set_windows_clipboard(query_text)
+            time.sleep(0.04)
+
+        vk_control = 0x11
+        vk_escape = 0x1B
+        vk_back = 0x08
+        vk_return = 0x0D
+        vk_a = 0x41
+        vk_k = 0x4B
+        vk_v = 0x56
+
+        # 先清理可能存在的浮层，再单独呼出对话搜索面板 Ctrl+K
+        _tap_key(vk_escape)
+        time.sleep(0.10)
+        _press_combo(vk_control, vk_k)
+        time.sleep(0.38)
+
+        # 独立分步执行全选、清空、粘贴，确保触发搜索框过滤事件
+        _press_combo(vk_control, vk_a)
+        time.sleep(0.06)
+        _tap_key(vk_back)
+        time.sleep(0.06)
+        _press_combo(vk_control, vk_v)
+
+        if auto_enter:
+            # 留足命令面板搜索防抖与结果列表重绘时间，避免误回车进入默认第一条对话
+            time.sleep(0.75)
+            _tap_key(vk_return)
+
+
+def _trigger_antigravity_jump(query_text: str, auto_enter: bool) -> None:
+    """校验环境、先写入剪贴板，并在独立后台线程执行切窗与按键联动."""
+    if sys.platform != "win32":
+        raise ValueError("一键跳转仅支持 Windows 桌面端")
+    set_windows_clipboard(query_text)
+    worker = threading.Thread(
+        target=_perform_antigravity_jump,
+        args=(query_text, auto_enter),
+        daemon=True,
+    )
+    worker.start()
+
+
+def resolve_jump_plan(
+    conversation_id: str,
+    conversations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """根据对话列表确定原生检索词，并判断标题是否唯一（决定是否自动回车进入）."""
+    target = next((c for c in conversations if c["id"] == conversation_id), None)
+    if not target:
+        raise ValueError("找不到目标对话，请刷新后重试")
+
+    native_title = " ".join(str(target.get("nativeTitle") or "").split())
+    summary = " ".join(str(target.get("summary") or "").split())
+    query_text = native_title or summary[:48].strip()
+    if not query_text:
+        raise ValueError("该对话暂无可检索的标题或摘要，无法自动定位")
+
+    norm_query = query_text.lower()
+    active_convs = [c for c in conversations if not c.get("nativeArchived")]
+    matches = 0
+    for c in active_convs:
+        cand_title = " ".join(str(c.get("nativeTitle") or "").split()).lower()
+        cand_summary = " ".join(str(c.get("summary") or "").split()).lower()
+        if cand_title == norm_query or (cand_title and norm_query in cand_title):
+            matches += 1
+        elif not cand_title and norm_query in cand_summary:
+            matches += 1
+
+    unique = matches == 1 and len(query_text) >= 2
+    return {
+        "query": query_text,
+        "unique": unique,
+        "matchCount": matches,
+        "autoEntered": unique,
+    }
+
+
+def jump_to_conversation(
+    conversation_id: str,
+    config_dir: Path | None = None,
+    antigravity_dir: Path | None = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    cid = str(conversation_id or "").strip()
+    if not cid or not GUID_RE.fullmatch(cid):
+        raise ValueError("无效的对话 ID")
+    snap = build_snapshot(config_dir, antigravity_dir, data_dir)
+    plan = resolve_jump_plan(cid, snap["conversations"])
+    _trigger_antigravity_jump(plan["query"], auto_enter=plan["autoEntered"])
+    return {"ok": True, **plan}
 
 
 def render_html() -> str:
@@ -662,17 +1133,11 @@ TOOLS = [
         "description": "保存项目置顶、项目顺序、排序方式、布局和分区折叠状态。",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "prefs": {"type": "object"},
-            },
+            "properties": {"prefs": {"type": "object"}},
             "required": ["prefs"],
             "additionalProperties": False,
         },
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "openWorldHint": False,
-        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
@@ -690,11 +1155,65 @@ TOOLS = [
             "required": ["conversationId"],
             "additionalProperties": False,
         },
-        "annotations": {
-            "readOnlyHint": False,
-            "destructiveHint": False,
-            "openWorldHint": False,
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "jump_to_conversation",
+        "title": "一键跳转到目标对话",
+        "description": "在 Antigravity 主窗口自动呼出 Ctrl+K 搜索目标对话；标题唯一时自动回车直达。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"conversationId": {"type": "string"}},
+            "required": ["conversationId"],
+            "additionalProperties": False,
         },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "pick_folder",
+        "title": "弹出系统文件夹选择器",
+        "description": "调用 Windows 原生目录选择对话框，返回所选本地文件夹路径。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"initialDir": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "create_folder",
+        "title": "新建本地文件夹",
+        "description": "在指定父目录下安全创建新文件夹。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "parentDir": {"type": "string"},
+                "folderName": {"type": "string"},
+            },
+            "required": ["parentDir", "folderName"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "save_project",
+        "title": "新建或保存项目配置",
+        "description": "新建项目或编辑已有项目的名称与关联文件夹，并原子保存到 Antigravity 项目目录。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "projectId": {"type": "string"},
+                "name": {"type": "string"},
+                "roots": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["name", "roots"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
@@ -710,11 +1229,7 @@ TOOLS = [
             "required": ["projectId"],
             "additionalProperties": False,
         },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "openWorldHint": False,
-        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
@@ -723,17 +1238,11 @@ TOOLS = [
         "description": "通过 antigravity://open?prompt=... 打开主窗口并预填提示词。",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "prompt": {"type": "string"},
-            },
+            "properties": {"prompt": {"type": "string"}},
             "required": ["prompt"],
             "additionalProperties": False,
         },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "openWorldHint": False,
-        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
@@ -742,17 +1251,11 @@ TOOLS = [
         "description": "当 iframe 剪贴板权限受限时，将标题或路径复制到系统剪贴板。",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-            },
+            "properties": {"text": {"type": "string"}},
             "required": ["text"],
             "additionalProperties": False,
         },
-        "annotations": {
-            "readOnlyHint": True,
-            "destructiveHint": False,
-            "openWorldHint": False,
-        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
 ]
@@ -786,6 +1289,47 @@ def call_tool(
             snap = apply_conversation_update(args, config_dir, antigravity_dir, data_dir)
             return {
                 "content": [{"type": "text", "text": "已更新对话状态"}],
+                "structuredContent": snap,
+            }
+
+        if name == "jump_to_conversation":
+            res = jump_to_conversation(
+                str(args.get("conversationId") or ""),
+                config_dir=config_dir,
+                antigravity_dir=antigravity_dir,
+                data_dir=data_dir,
+            )
+            msg = (
+                "已自动定位并进入目标对话"
+                if res["autoEntered"]
+                else f"存在 {res['matchCount']} 条相似标题对话，已为你打开搜索框请确认回车"
+            )
+            return {
+                "content": [{"type": "text", "text": msg}],
+                "structuredContent": res,
+            }
+
+        if name == "pick_folder":
+            res = pick_local_folder(str(args.get("initialDir") or ""))
+            return {
+                "content": [{"type": "text", "text": res["path"] or "已取消选择"}],
+                "structuredContent": res,
+            }
+
+        if name == "create_folder":
+            res = create_local_folder(
+                str(args.get("parentDir") or ""),
+                str(args.get("folderName") or ""),
+            )
+            return {
+                "content": [{"type": "text", "text": f"已创建文件夹：{res['path']}"}],
+                "structuredContent": res,
+            }
+
+        if name == "save_project":
+            snap = save_project_config(args, config_dir, antigravity_dir, data_dir)
+            return {
+                "content": [{"type": "text", "text": "已保存项目配置"}],
                 "structuredContent": snap,
             }
 
@@ -829,7 +1373,10 @@ def call_tool(
 
         raise ValueError(f"未知操作：{name}")
     except Exception as exc:
-        msg = str(exc) if isinstance(exc, (ValueError, OSError)) else "操作失败，请稍后重试"
+        if isinstance(exc, (ValueError, OSError)):
+            msg = str(exc)
+        else:
+            msg = f"操作失败（{type(exc).__name__}），请稍后重试"
         return {"content": [{"type": "text", "text": msg}], "isError": True}
 
 

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "project-view",
   "displayName": "项目视图",
-  "version": "1.0.0",
-  "description": "在 Antigravity 左侧按项目聚合浏览本地项目与对话，支持卡片/列表切换、关键词搜索、项目置顶排序、打开项目文件夹及对话置顶、重命名与归档。",
+  "version": "1.1.0",
+  "description": "在 Antigravity 左侧按项目聚合浏览本地项目与对话，支持点击对话一键跳转、新建/编辑项目与文件夹、卡片/列表切换、关键词搜索及对话置顶重命名归档。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "csy930710",

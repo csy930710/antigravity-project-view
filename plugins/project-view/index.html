@@ -72,6 +72,50 @@
     </form>
   </dialog>
 
+  <dialog id="projectDialog" class="modal">
+    <form method="dialog" id="projectForm">
+      <div class="modal-head">
+        <h3 id="projectDialogTitle">新建项目</h3>
+        <button type="button" class="icon-btn" data-close-dialog="projectDialog" title="关闭" data-icon="close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label class="field-label" for="projectNameInput">项目名称</label>
+          <input id="projectNameInput" class="text-input" type="text" maxlength="120" placeholder="例如：云枢控制台（添加目录时可自动填入）">
+        </div>
+
+        <div class="form-group">
+          <div class="field-row">
+            <label class="field-label" style="margin:0">关联本地文件夹</label>
+            <div class="field-actions">
+              <button type="button" class="btn" id="pickFolderBtn" data-action="pick-project-folder">选择已有目录</button>
+              <button type="button" class="btn" id="toggleNewFolderBtn" data-action="toggle-new-folder">新建本地文件夹</button>
+            </div>
+          </div>
+
+          <div id="newFolderBox" class="sub-panel" hidden>
+            <div class="inline-row">
+              <input id="newFolderParent" class="text-input" type="text" placeholder="点击右侧「浏览…」选择父目录，或手动输入路径">
+              <button type="button" class="btn" data-action="pick-parent-folder">浏览…</button>
+            </div>
+            <div class="inline-row" style="margin-top:8px">
+              <input id="newFolderName" class="text-input" type="text" maxlength="120" placeholder="新文件夹名称">
+              <button type="button" class="btn primary" id="createFolderConfirmBtn" data-action="create-project-folder">创建并添加</button>
+            </div>
+          </div>
+
+          <div id="projectRootsList" class="roots-list"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="field-hint" style="margin:0">保存后自动写入 Antigravity 项目配置目录</span>
+        <div class="spacer"></div>
+        <button type="button" class="btn" data-close-dialog="projectDialog">取消</button>
+        <button type="submit" class="btn primary" id="saveProjectBtn">保存项目</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast" role="status" hidden></div>
   <script>/*SCRIPT*/</script>
 </body>

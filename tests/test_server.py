@@ -285,6 +285,123 @@ class ProjectViewServerTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             server.dispatch("unknown/method", {})
 
+    def test_win32_input_struct_size_and_uri_roundtrip(self) -> None:
+        import ctypes
+
+        expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        self.assertEqual(ctypes.sizeof(server._INPUT), expected_size)
+
+        uri = server.local_path_to_uri(r"G:\中文项目\子目录")
+        self.assertEqual(uri, "file:///g%3A/%E4%B8%AD%E6%96%87%E9%A1%B9%E7%9B%AE/%E5%AD%90%E7%9B%AE%E5%BD%95")
+        self.assertEqual(server.uri_to_local_path(uri), os.path.normpath("g:/中文项目/子目录"))
+
+    def test_jump_plan_unique_and_duplicate(self) -> None:
+        convs = [
+            {
+                "id": self.c1_id,
+                "title": "我的别名",
+                "nativeTitle": "Unique Native Title",
+                "summary": "some summary",
+                "nativeArchived": False,
+            },
+            {
+                "id": self.c2_id,
+                "title": "Duplicate",
+                "nativeTitle": "Same Title",
+                "summary": "s1",
+                "nativeArchived": False,
+            },
+            {
+                "id": self.c3_id,
+                "title": "Duplicate 2",
+                "nativeTitle": "Same Title",
+                "summary": "s2",
+                "nativeArchived": False,
+            },
+        ]
+        # 唯一标题优先取原生标题并自动回车
+        plan_unique = server.resolve_jump_plan(self.c1_id, convs)
+        self.assertEqual(plan_unique["query"], "Unique Native Title")
+        self.assertTrue(plan_unique["autoEntered"])
+        self.assertEqual(plan_unique["matchCount"], 1)
+
+        # 重名对话不自动回车
+        plan_dup = server.resolve_jump_plan(self.c2_id, convs)
+        self.assertEqual(plan_dup["query"], "Same Title")
+        self.assertFalse(plan_dup["autoEntered"])
+        self.assertEqual(plan_dup["matchCount"], 2)
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_LS_ADDRESS": ""}, clear=False), mock.patch.object(
+            server, "_trigger_antigravity_jump"
+        ) as mocked_jump:
+            res = server.jump_to_conversation(self.c1_id, self.config_dir, self.ag_dir, self.data_dir)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["query"], "中文标题")
+            self.assertTrue(res["autoEntered"])
+            mocked_jump.assert_called_once_with("中文标题", auto_enter=True)
+
+    def test_create_folder_and_save_project(self) -> None:
+        ws_parent = self.root / "workspaces"
+        ws_parent.mkdir()
+
+        created = server.create_local_folder(str(ws_parent), "演示目录")
+        new_dir = Path(created["path"])
+        self.assertTrue(new_dir.is_dir())
+
+        # 重名、非法名称拦截
+        with self.assertRaises(ValueError):
+            server.create_local_folder(str(ws_parent), "演示目录")
+        for bad in ("..", "a/b", "bad:name", "CON"):
+            with self.assertRaises(ValueError):
+                server.create_local_folder(str(ws_parent), bad)
+
+        # 模拟一个带 .git 的目录
+        git_dir = ws_parent / "demo-git"
+        (git_dir / ".git").mkdir(parents=True)
+        (git_dir / ".git" / "HEAD").write_text("ref: refs/heads/develop\n", encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_LS_ADDRESS": ""}, clear=False):
+            snap = server.save_project_config(
+                {"name": "新项目", "roots": [str(git_dir), str(new_dir)]},
+                self.config_dir,
+                self.ag_dir,
+                self.data_dir,
+            )
+            pid = snap["savedProjectId"]
+            self.assertTrue(snap["isNewProject"])
+            raw = json.loads((self.config_dir / "projects" / f"{pid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["name"], "新项目")
+            res_list = raw["projectResources"]["resources"]
+            self.assertEqual(res_list[0]["gitFolder"]["defaultBranch"], "develop")
+            self.assertIn("folderUri", res_list[1])
+
+            # 往已有项目写自定义字段，再编辑确认无损保留
+            raw["permissionGrants"] = {"v2Migrated": True}
+            raw["settings"] = {"sandbox": True}
+            (self.config_dir / "projects" / f"{pid}.json").write_text(
+                json.dumps(raw, ensure_ascii=False), encoding="utf-8"
+            )
+            snap2 = server.save_project_config(
+                {"projectId": pid, "name": "改名后的项目", "roots": [str(new_dir)]},
+                self.config_dir,
+                self.ag_dir,
+                self.data_dir,
+            )
+            self.assertFalse(snap2["isNewProject"])
+            raw2 = json.loads((self.config_dir / "projects" / f"{pid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw2["name"], "改名后的项目")
+            self.assertEqual(raw2["permissionGrants"], {"v2Migrated": True})
+            self.assertEqual(raw2["settings"], {"sandbox": True})
+
+            # 禁止修改 Sidecar 虚拟项目
+            with self.assertRaises(ValueError):
+                server.save_project_config(
+                    {"projectId": "33333333-3333-3333-3333-333333333333", "name": "x", "roots": [str(new_dir)]},
+                    self.config_dir,
+                    self.ag_dir,
+                    self.data_dir,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

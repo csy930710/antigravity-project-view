@@ -15,6 +15,15 @@
   const renameInput = $("#renameInput");
   const renameOriginHint = $("#renameOriginHint");
   const renameResetBtn = $("#renameResetBtn");
+  const projectDialog = $("#projectDialog");
+  const projectForm = $("#projectForm");
+  const projectDialogTitle = $("#projectDialogTitle");
+  const projectNameInput = $("#projectNameInput");
+  const projectRootsList = $("#projectRootsList");
+  const newFolderBox = $("#newFolderBox");
+  const newFolderParent = $("#newFolderParent");
+  const newFolderName = $("#newFolderName");
+  const saveProjectBtn = $("#saveProjectBtn");
 
   const ICONS = {
     panel: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM9 3v18",
@@ -36,6 +45,9 @@
     launch: "M7 17 18 6M7 6h11v11",
     close: "M6 6l12 12M18 6 6 18",
     inbox: "M4 4h16v12l-3 4H7l-3-4V4Zm0 10h4l2 2h4l2-2h4",
+    plus: "M12 5v14M5 12h14",
+    info: "M12 16v-4M12 8h.01M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+    trash: "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14",
   };
 
   const FOLDER_COLORS = ["#6377eb", "#3b9ae1", "#2fa891", "#e59a3c", "#8e6ee2", "#548cd8", "#d9756a"];
@@ -88,11 +100,16 @@
   let activeProjectId = null;
   let query = "";
   let busy = false;
+  let jumping = false;
   let savingChain = Promise.resolve();
   let snapshotSig = "";
   let toastTimer = null;
   let renamingConvId = null;
   let dragState = null;
+
+  // 新建/编辑项目表单状态
+  let editingProjectId = null;
+  let editingRoots = []; // [{ path, branch }]
 
   function showToast(msg) {
     clearTimeout(toastTimer);
@@ -100,7 +117,7 @@
     toastEl.hidden = false;
     toastTimer = setTimeout(() => {
       toastEl.hidden = true;
-    }, 2600);
+    }, 2800);
   }
 
   function applyHostContext(ctx) {
@@ -119,13 +136,13 @@
     }
   }
 
-  function rpcRequest(method, params = {}) {
+  function rpcRequest(method, params = {}, timeoutMs = 10000) {
     return new Promise((resolve, reject) => {
       const id = ++seq;
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`本地服务响应超时 (${method})`));
-      }, 10000);
+      }, timeoutMs);
       pending.set(id, (msg) => {
         clearTimeout(timer);
         pending.delete(id);
@@ -143,9 +160,9 @@
     window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
   }
 
-  async function callTool(name, args = {}) {
+  async function callTool(name, args = {}, timeoutMs = 10000) {
     if (!ready) throw new Error("MCP App 尚未初始化完成");
-    const res = await rpcRequest("tools/call", { name, arguments: args });
+    const res = await rpcRequest("tools/call", { name, arguments: args }, timeoutMs);
     if (res?.isError) {
       throw new Error(res.content?.[0]?.text || `工具调用失败: ${name}`);
     }
@@ -202,6 +219,12 @@
     return new Date(ms).toLocaleString("zh-CN", { hour12: false });
   }
 
+  function folderBaseName(fullPath) {
+    const clean = String(fullPath || "").replace(/[\\/]+$/, "");
+    const parts = clean.split(/[\\/]/);
+    return parts[parts.length - 1] || "";
+  }
+
   function ingestSnapshot(snap) {
     snapshotSig = JSON.stringify([snap.projects, snap.conversations, snap.prefs, snap.meta?.syncMode]);
     data = snap;
@@ -228,7 +251,7 @@
     statusText.textContent = isLive ? "已连接 Antigravity 服务" : "本地索引 · 视图偏好独立保存";
     statusText.title = isLive
       ? "实时读写同步 ConversationService"
-      : "只读读取本地项目与对话索引，置顶/排序/别名/归档保存在插件数据目录";
+      : "只读读取本地索引；新建/编辑项目直接落盘，视图置顶与排序独立保存";
 
     render();
   }
@@ -348,6 +371,27 @@
     showToast("已更新项目手动排序");
   }
 
+  async function jumpToConversation(conversationId) {
+    if (jumping) return;
+    const conv = convsById.get(conversationId);
+    if (!conv) return;
+    jumping = true;
+    showToast(`正在跳转到「${conv.title}」…`);
+    try {
+      const res = await callTool("jump_to_conversation", { conversationId }, 15000);
+      if (convDialog.open) convDialog.close();
+      if (res && !res.autoEntered) {
+        showToast(`存在 ${res.matchCount} 条相似标题对话，已打开搜索框请确认回车`);
+      }
+    } catch (err) {
+      showToast(`跳转失败：${err.message}`);
+    } finally {
+      setTimeout(() => {
+        jumping = false;
+      }, 1800);
+    }
+  }
+
   async function updateConversation(conversationId, patch, toastMsg) {
     try {
       const snap = await callTool("update_conversation", { conversationId, ...patch });
@@ -370,7 +414,7 @@
       showToast(successMsg);
       return;
     } catch {
-      // iframe 可能被 Permissions-Policy 拦截剪贴板，自动回退到后端系统剪贴板
+      // iframe 剪贴板权限受限时自动回退到后端系统剪贴板
     }
     try {
       await callTool("copy_text", { text });
@@ -379,6 +423,71 @@
       showToast(`复制失败：${err.message}`);
     }
   }
+
+  // ======================== 项目配置弹窗 ========================
+
+  function renderProjectRoots() {
+    if (!editingRoots.length) {
+      projectRootsList.innerHTML =
+        '<div class="roots-empty">尚未添加本地文件夹，请点击上方「选择已有目录」或「新建本地文件夹」。</div>';
+      return;
+    }
+    projectRootsList.innerHTML = editingRoots
+      .map(
+        (item, idx) => `
+        <div class="root-item">
+          <span class="root-item-path clip" title="${esc(item.path)}">${esc(item.path)}</span>
+          ${item.branch ? `<span class="branch-tag">git: ${esc(item.branch)}</span>` : ""}
+          <button type="button" class="icon-btn" data-action="remove-editing-root" data-index="${idx}" title="移除该目录">
+            ${iconSvg("trash")}
+          </button>
+        </div>
+      `
+      )
+      .join("");
+  }
+
+  function addRootToEditor(path, branch = "") {
+    if (!path) return;
+    const norm = path.toLowerCase().replace(/[\\/]+$/, "");
+    if (editingRoots.some((r) => r.path.toLowerCase().replace(/[\\/]+$/, "") === norm)) {
+      showToast("该文件夹已在关联列表中");
+      return;
+    }
+    editingRoots.push({ path, branch });
+    if (!projectNameInput.value.trim()) {
+      projectNameInput.value = folderBaseName(path);
+    }
+    renderProjectRoots();
+  }
+
+  function openProjectModal(projectId = null) {
+    editingProjectId = projectId;
+    newFolderBox.hidden = true;
+    newFolderParent.value = "";
+    newFolderName.value = "";
+
+    if (projectId) {
+      const proj = projectsById.get(projectId);
+      if (!proj) return;
+      projectDialogTitle.textContent = "编辑项目";
+      projectNameInput.value = proj.name;
+      editingRoots = (proj.roots || []).map((r, i) => ({
+        path: r,
+        branch: i === 0 ? proj.defaultBranch || "" : "",
+      }));
+    } else {
+      projectDialogTitle.textContent = "新建项目";
+      projectNameInput.value = "";
+      editingRoots = [];
+    }
+
+    renderProjectRoots();
+    projectDialog.showModal();
+    setTimeout(() => projectNameInput.focus(), 20);
+  }
+
+  // ======================== 主视图渲染 ========================
 
   function renderNav() {
     const { pinned, unpinned, pinSet } = getPartitionedProjects();
@@ -465,7 +574,7 @@
                 recentConvs
                   .map(
                     (c) => `
-                    <div class="nav-row" data-action="open-conv" data-conv-id="${esc(c.id)}">
+                    <div class="nav-row" data-action="jump-conv" data-conv-id="${esc(c.id)}" title="点击一键跳转到对话：${esc(c.title)}">
                       <span class="run-dot ${c.runState === "running" ? "running" : ""}"></span>
                       <span class="row-title clip">${esc(c.title)}</span>
                       <span class="row-meta">${formatTime(c.updatedMs)}</span>
@@ -514,9 +623,10 @@
     }
 
     const isProjectBoard = !activeProjectId && (activePage === "projects" || activePage === "pinned");
-    const sortTarget = activeProjectId || activePage === "recent" || activePage === "standalone"
-      ? "recent"
-      : activePage;
+    const sortTarget =
+      activeProjectId || activePage === "recent" || activePage === "standalone"
+        ? "recent"
+        : activePage;
     const currentSort = prefs.sort[sortTarget] || "recent";
 
     toolbarEl.innerHTML = `
@@ -548,6 +658,10 @@
       <button class="btn ${prefs.showArchived ? "active-toggle" : ""}" data-action="toggle-archived" title="切换显示已归档对话">
         ${iconSvg("archive")}已归档 (${archivedTotal})
       </button>
+
+      <button class="btn primary" data-action="new-project" title="新建本地项目与文件夹">
+        ${iconSvg("plus")}新建项目
+      </button>
     `;
   }
 
@@ -578,6 +692,10 @@
                     data-action="pin-project"
                     data-project-id="${esc(proj.id)}"
                     title="${isPinned ? "取消置顶" : "置顶项目"}">${iconSvg("pin")}</button>
+            <button class="icon-btn"
+                    data-action="edit-project"
+                    data-project-id="${esc(proj.id)}"
+                    title="编辑项目配置">${iconSvg("edit")}</button>
             ${
               primaryRoot
                 ? `<button class="icon-btn"
@@ -600,7 +718,7 @@
             previewChats
               .map(
                 (c) => `
-                <div class="mini-chat" data-action="open-conv" data-conv-id="${esc(c.id)}">
+                <div class="mini-chat" data-action="jump-conv" data-conv-id="${esc(c.id)}" title="点击一键跳转到该对话">
                   <span class="run-dot ${c.runState === "running" ? "running" : ""}"></span>
                   ${c.pinned ? '<span class="tag pin">置顶</span>' : ""}
                   ${c.archived ? '<span class="tag archived">归档</span>' : ""}
@@ -652,6 +770,10 @@
                   data-action="pin-project"
                   data-project-id="${esc(proj.id)}"
                   title="${isPinned ? "取消置顶" : "置顶项目"}">${iconSvg("pin")}</button>
+          <button class="icon-btn"
+                  data-action="edit-project"
+                  data-project-id="${esc(proj.id)}"
+                  title="编辑项目配置">${iconSvg("edit")}</button>
           ${
             primaryRoot
               ? `<button class="icon-btn"
@@ -681,8 +803,9 @@
     const summaryDiffers = conv.summary && conv.summary !== conv.title;
     return `
       <div class="conv-row ${conv.archived ? "archived" : ""}"
-           data-action="open-conv"
-           data-conv-id="${esc(conv.id)}">
+           data-action="jump-conv"
+           data-conv-id="${esc(conv.id)}"
+           title="点击一键跳转到该对话">
         <span class="run-dot ${conv.runState === "running" ? "running" : ""}"
               title="${conv.runState === "running" ? "运行中" : "空闲"}"></span>
         <div class="conv-main">
@@ -703,8 +826,8 @@
         </div>
         <span class="conv-time">${formatTime(conv.updatedMs)}</span>
         <div class="conv-ops">
-          <button class="icon-btn" data-action="copy-conv-title" data-conv-id="${esc(conv.id)}" title="复制标题（Ctrl+K 搜索直达）">
-            ${iconSvg("copy")}
+          <button class="icon-btn" data-action="open-conv" data-conv-id="${esc(conv.id)}" title="查看对话详情与摘要">
+            ${iconSvg("info")}
           </button>
           <button class="icon-btn ${conv.pinned ? "active" : ""}" data-action="toggle-conv-pin" data-conv-id="${esc(conv.id)}" title="${conv.pinned ? "取消置顶" : "置顶对话"}">
             ${iconSvg("pin")}
@@ -743,6 +866,9 @@
             <button class="btn ${isPinned ? "active-toggle" : ""}" data-action="pin-project" data-project-id="${esc(proj.id)}">
               ${iconSvg("pin")}${isPinned ? "已置顶" : "置顶项目"}
             </button>
+            <button class="btn" data-action="edit-project" data-project-id="${esc(proj.id)}">
+              ${iconSvg("edit")}编辑项目
+            </button>
             ${
               primaryRoot
                 ? `<button class="btn" data-action="open-folder" data-project-id="${esc(proj.id)}">${iconSvg("folderOpen")}打开文件夹</button>`
@@ -755,7 +881,7 @@
         </section>
 
         <div class="section-bar">
-          <h2>对话列表（${allConvs.length}）</h2>
+          <h2>对话列表（${allConvs.length}，点击对话即可一键跳转）</h2>
         </div>
 
         ${
@@ -789,7 +915,7 @@
     }
 
     if (!pinned.length && !unpinned.length) {
-      contentEl.innerHTML = '<div class="empty-state">没有匹配的项目，试试清空关键词或点击左下角刷新。</div>';
+      contentEl.innerHTML = '<div class="empty-state">没有匹配的项目，可点击右上角「新建项目」或清空搜索条件。</div>';
       return;
     }
 
@@ -852,15 +978,18 @@
         <div class="summary-box">${esc(conv.summary || "暂无对话摘要")}</div>
 
         <div class="tip-box">
-          提示：点击下方「复制标题」，然后在 Antigravity 按 <strong>Ctrl + K</strong> 粘贴即可快速切回原对话。
+          点击「一键跳转」会自动呼出 Antigravity 对话搜索并定位该对话（标题唯一时自动回车进入）。
         </div>
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn primary" data-action="copy-conv-title" data-conv-id="${esc(conv.id)}">
-          ${iconSvg("copy")}复制标题 (Ctrl+K)
+        <button type="button" class="btn primary" data-action="jump-conv" data-conv-id="${esc(conv.id)}">
+          ${iconSvg("launch")}一键跳转
+        </button>
+        <button type="button" class="btn" data-action="copy-conv-title" data-conv-id="${esc(conv.id)}">
+          ${iconSvg("copy")}复制标题
         </button>
         <button type="button" class="btn" data-action="continue-conv-prompt" data-conv-id="${esc(conv.id)}">
-          ${iconSvg("launch")}发起关联新对话
+          发起关联新对话
         </button>
         <div class="spacer"></div>
         <button type="button" class="btn ${conv.pinned ? "active-toggle" : ""}" data-action="toggle-conv-pin" data-conv-id="${esc(conv.id)}">
@@ -894,8 +1023,8 @@
   }
 
   async function refresh(manual = false) {
-    if (busy || dragState) return;
-    if (!manual && (convDialog.open || renameDialog.open)) return;
+    if (busy || dragState || jumping) return;
+    if (!manual && (convDialog.open || renameDialog.open || projectDialog.open)) return;
     busy = true;
     try {
       const snap = await callTool("project_view", {});
@@ -918,6 +1047,18 @@
   }
 
   // 事件绑定
+  const STOP_ACTIONS = new Set([
+    "pin-project",
+    "edit-project",
+    "open-folder",
+    "new-project-prompt",
+    "open-conv",
+    "copy-conv-title",
+    "toggle-conv-pin",
+    "rename-conv",
+    "toggle-conv-archive",
+  ]);
+
   document.addEventListener("click", async (event) => {
     const closeTarget = event.target.closest("[data-close-dialog]");
     if (closeTarget) {
@@ -930,15 +1071,7 @@
     if (!actionEl) return;
 
     const action = actionEl.dataset.action;
-    if (
-      action === "pin-project" ||
-      action === "open-folder" ||
-      action === "new-project-prompt" ||
-      action === "copy-conv-title" ||
-      action === "toggle-conv-pin" ||
-      action === "rename-conv" ||
-      action === "toggle-conv-archive"
-    ) {
+    if (STOP_ACTIONS.has(action)) {
       event.stopPropagation();
     }
 
@@ -967,6 +1100,7 @@
         render();
         break;
       case "open-project":
+        event.stopPropagation();
         activeProjectId = actionEl.dataset.projectId;
         if (window.innerWidth <= 780) appEl.classList.add("collapsed");
         render();
@@ -974,6 +1108,72 @@
       case "pin-project":
         toggleProjectPin(actionEl.dataset.projectId);
         break;
+      case "new-project":
+        openProjectModal(null);
+        break;
+      case "edit-project":
+        openProjectModal(actionEl.dataset.projectId);
+        break;
+      case "pick-project-folder":
+        try {
+          const res = await callTool("pick_folder", {}, 120000);
+          if (res && !res.cancelled && res.path) {
+            addRootToEditor(res.path, res.defaultBranch || "");
+          }
+        } catch (err) {
+          showToast(`选择文件夹失败：${err.message}`);
+        }
+        break;
+      case "toggle-new-folder":
+        newFolderBox.hidden = !newFolderBox.hidden;
+        if (!newFolderBox.hidden) {
+          setTimeout(() => newFolderParent.focus(), 20);
+        }
+        break;
+      case "pick-parent-folder":
+        try {
+          const res = await callTool(
+            "pick_folder",
+            { initialDir: newFolderParent.value.trim() },
+            120000
+          );
+          if (res && !res.cancelled && res.path) {
+            newFolderParent.value = res.path;
+            newFolderName.focus();
+          }
+        } catch (err) {
+          showToast(`选择父目录失败：${err.message}`);
+        }
+        break;
+      case "create-project-folder": {
+        const parentDir = newFolderParent.value.trim();
+        const folderName = newFolderName.value.trim();
+        if (!parentDir) return showToast("请先选择或填写父目录路径");
+        if (!folderName) return showToast("请输入新文件夹名称");
+        try {
+          const res = await callTool("create_folder", {
+            parentDir,
+            folderName,
+          });
+          if (res?.path) {
+            addRootToEditor(res.path, res.defaultBranch || "");
+            newFolderName.value = "";
+            newFolderBox.hidden = true;
+            showToast(`已创建并添加文件夹：${res.path}`);
+          }
+        } catch (err) {
+          showToast(`创建文件夹失败：${err.message}`);
+        }
+        break;
+      }
+      case "remove-editing-root": {
+        const idx = Number(actionEl.dataset.index);
+        if (!Number.isNaN(idx)) {
+          editingRoots.splice(idx, 1);
+          renderProjectRoots();
+        }
+        break;
+      }
       case "set-layout":
         prefs.layout = actionEl.dataset.layout;
         render();
@@ -1004,6 +1204,9 @@
         }
         break;
       }
+      case "jump-conv":
+        await jumpToConversation(actionEl.dataset.convId);
+        break;
       case "open-conv":
         openConvDetail(actionEl.dataset.convId);
         break;
@@ -1018,7 +1221,9 @@
         const conv = convsById.get(actionEl.dataset.convId);
         if (!conv) break;
         const proj = conv.projectId ? projectsById.get(conv.projectId) : null;
-        const prefix = proj ? `围绕项目「${proj.name}」之前的对话「${conv.title}」继续：` : `围绕之前的对话「${conv.title}」继续：`;
+        const prefix = proj
+          ? `围绕项目「${proj.name}」之前的对话「${conv.title}」继续：`
+          : `围绕之前的对话「${conv.title}」继续：`;
         try {
           await callTool("open_prompt", { prompt: prefix });
           showToast("已在 Antigravity 预填关联新对话");
@@ -1057,6 +1262,32 @@
     }
   });
 
+  projectForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = projectNameInput.value.trim();
+    if (!name) return showToast("请输入项目名称");
+    if (!editingRoots.length) return showToast("请至少选择一个或新建一个本地文件夹");
+
+    saveProjectBtn.disabled = true;
+    try {
+      const payload = {
+        name,
+        roots: editingRoots.map((r) => r.path),
+      };
+      if (editingProjectId) payload.projectId = editingProjectId;
+      const snap = await callTool("save_project", payload);
+      projectDialog.close();
+      if (snap && Array.isArray(snap.projects)) {
+        ingestSnapshot(snap);
+      }
+      showToast(editingProjectId ? "已保存项目配置" : "已新建并保存项目");
+    } catch (err) {
+      showToast(`保存失败：${err.message}`);
+    } finally {
+      saveProjectBtn.disabled = false;
+    }
+  });
+
   document.addEventListener("change", (event) => {
     const select = event.target.closest("#sortSelect");
     if (!select) return;
@@ -1091,7 +1322,7 @@
     renamingConvId = null;
   });
 
-  // 拖拽项目排序（支持侧栏、卡片、列表）
+  // 拖拽项目排序
   document.addEventListener("dragstart", (event) => {
     const item = event.target.closest("[data-drag-id]");
     if (!item) return;
@@ -1135,8 +1366,9 @@
     document.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
   });
 
-  // 快捷键 Ctrl+K 聚焦搜索 / Esc 清空搜索
+  // 快捷键 Ctrl+K 聚焦插件内搜索 / Esc 清空搜索
   document.addEventListener("keydown", (event) => {
+    if (jumping) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
       if (appEl.classList.contains("collapsed")) {
@@ -1151,7 +1383,7 @@
     }
   });
 
-  // 轻量定时刷新（仅页面可见且空闲时）
+  // 轻量定时刷新（仅页面可见且无弹窗打开时）
   setInterval(() => {
     if (document.visibilityState === "visible" && ready) {
       refresh(false);
@@ -1162,7 +1394,7 @@
     try {
       const initRes = await rpcRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "project-view", version: "1.0.0" },
+        appInfo: { name: "project-view", version: "1.1.0" },
         appCapabilities: {},
       });
       applyHostContext(initRes?.hostContext);
